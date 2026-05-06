@@ -925,6 +925,58 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::ConnectAsync(
             }
 
             if (gatt_result.Status() == GattCommunicationStatus::Success && device.ConnectionStatus() == BluetoothConnectionStatus::Connected) {
+                 bool gatt_session_failed = false;
+                 try {
+                     co_await winrt::resume_background();
+                     auto session = co_await GattSession::FromDeviceIdAsync(device.BluetoothDeviceId());
+                     int32_t max_pdu_size = 0;
+                     if (session) {
+                         session.MaintainConnection(true);
+                         max_pdu_size = static_cast<int32_t>(session.MaxPduSize());
+                         auto mtu_token = session.MaxPduSizeChanged(
+                             [this, remote_id](const GattSession& sender, const IInspectable& args) {
+                                 OnMaxPduSizeChanged(remote_id, sender, args);
+                             });
+
+                         {
+                             std::lock_guard<std::mutex> lock(devices_mutex_);
+                             auto it_gs = gatt_sessions_.find(remote_id);
+                             if (it_gs != gatt_sessions_.end()) {
+                                 try {
+                                     auto old_session = it_gs->second.as<GattSession>();
+                                     auto it_mtu = mtu_tokens_.find(remote_id);
+                                     if (it_mtu != mtu_tokens_.end()) {
+                                         old_session.MaxPduSizeChanged(it_mtu->second);
+                                     }
+                                     old_session.Close();
+                                 } catch (...) {}
+                             }
+                             gatt_sessions_[remote_id] = session;
+                             mtu_tokens_[remote_id] = mtu_token;
+                         }
+                     }
+
+                     if (max_pdu_size > 0) {
+                         co_await ui_thread_;
+                         flutter::EncodableMap mtu_response;
+                         mtu_response[flutter::EncodableValue("remote_id")] = flutter::EncodableValue(remote_id);
+                         mtu_response[flutter::EncodableValue("mtu")] = flutter::EncodableValue(max_pdu_size);
+                         mtu_response[flutter::EncodableValue("success")] = flutter::EncodableValue(1);
+                         mtu_response[flutter::EncodableValue("error_code")] = flutter::EncodableValue(0);
+                         mtu_response[flutter::EncodableValue("error_string")] = flutter::EncodableValue("");
+                         channel_->InvokeMethod("OnMtuChanged", std::make_unique<flutter::EncodableValue>(mtu_response));
+                     } else {
+                         co_await ui_thread_;
+                     }
+                 } catch (...) {
+                     gatt_session_failed = true;
+                 }
+
+                 co_await ui_thread_;
+                 if (gatt_session_failed) {
+                     Log("ConnectAsync: failed to create GattSession for %s", remote_id.c_str());
+                 }
+
                  // Only send connection state if not already sent by OnConnectionStatusChanged
                  if (!already_in_connected) {
                      flutter::EncodableMap connection_state;
